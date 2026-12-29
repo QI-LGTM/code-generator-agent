@@ -1,0 +1,33 @@
+# 环境变量与敏感配置（禁止提交）
+.env
+.env.local
+.env.*.local
+
+# Python 编译缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 运行时生成的代码文件
+output/*
+!output/.gitkeep
+
+# IDE 与系统缓存
+.vscode/
+.idea/
+.streamlit/
+.DS_Store
+Thumbs.db
+
+# 归档包与录屏媒体文件
+*.zip
+*.rar
+*.7z
+*.mp4
+*.mov
