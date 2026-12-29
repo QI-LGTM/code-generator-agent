@@ -144,7 +144,13 @@ def _on_provider_change() -> None:
 def _list_output_files(workspace_dir: Path) -> List[Path]:
     if not workspace_dir.exists():
         return []
-    return sorted(p for p in workspace_dir.rglob("*") if p.is_file() and p.name != ".gitkeep")
+    return sorted(
+        p for p in workspace_dir.rglob("*")
+        if p.is_file()
+        and p.name != ".gitkeep"
+        and "__pycache__" not in p.parts
+        and p.suffix.lower() not in {".pyc", ".pyo"}
+    )
 
 
 def _render_tool_calls(tool_calls: List[Dict[str, Any]]) -> None:

@@ -103,7 +103,14 @@ def test_multifile_workspace_and_zip_export(tmp_path: Path):
 
     assert "output/mini/app.py" in tools["save_code_to_file"].invoke({"code": "print(1)\n", "filename": "mini/app.py"})
     assert "output/mini/README.md" in tools["save_code_to_file"].invoke({"code": "# Mini\n", "filename": "mini/README.md"})
-    assert "output/mini/app.py" in tools["list_workspace_files"].invoke({})
+    # Create a __pycache__/.pyc file and verify it is excluded from listing and zip export
+    pycache = tmp_path / "mini" / "__pycache__"
+    pycache.mkdir(parents=True)
+    (pycache / "app.cpython-313.pyc").write_bytes(b"fake_pyc")
+
+    listed = tools["list_workspace_files"].invoke({})
+    assert "output/mini/app.py" in listed
+    assert ".pyc" not in listed
     assert "print(1)" in tools["read_file"].invoke({"file_path": "mini/app.py"})
     assert "安全拦截" in tools["read_file"].invoke({"file_path": "../.env"})
 
@@ -112,3 +119,4 @@ def test_multifile_workspace_and_zip_export(tmp_path: Path):
         names = set(zf.namelist())
         assert "mini/app.py" in names
         assert "mini/README.md" in names
+        assert not any(n.endswith(".pyc") for n in names)

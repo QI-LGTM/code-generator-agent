@@ -101,6 +101,15 @@ def truncate_output(text: str, max_chars: int) -> str:
     return f"{text[:max_chars]}\n... [输出过长，已截断剩余 {omitted} 个字符]"
 
 
+def _is_visible_workspace_file(path: Path) -> bool:
+    """Return True if path is a real user-visible workspace file (excluding .gitkeep and __pycache__)."""
+    if not path.is_file() or path.name == ".gitkeep":
+        return False
+    if "__pycache__" in path.parts or path.suffix.lower() in {".pyc", ".pyo"}:
+        return False
+    return True
+
+
 def build_workspace_zip(workspace_dir: Path) -> bytes:
     """Package all saved files in workspace_dir into an in-memory ZIP archive."""
     buf = io.BytesIO()
@@ -108,7 +117,7 @@ def build_workspace_zip(workspace_dir: Path) -> bytes:
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         if workspace_root.exists():
             for file_path in sorted(workspace_root.rglob("*")):
-                if file_path.is_file() and file_path.name != ".gitkeep":
+                if _is_visible_workspace_file(file_path):
                     arcname = file_path.relative_to(workspace_root).as_posix()
                     zf.write(file_path, arcname=arcname)
     return buf.getvalue()
@@ -393,10 +402,7 @@ def create_tools(
         if not workspace_root.exists():
             return "工作区目录为空。"
 
-        files = sorted(
-            p for p in workspace_root.rglob("*")
-            if p.is_file() and p.name != ".gitkeep"
-        )
+        files = sorted(p for p in workspace_root.rglob("*") if _is_visible_workspace_file(p))
         if not files:
             return "工作区 output/ 中暂无已保存的文件。"
 
