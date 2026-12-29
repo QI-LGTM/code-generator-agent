@@ -1,4 +1,4 @@
-"""Core ReAct Agent orchestration, streaming event handling, and turn-safe session memory."""
+"""Core ReAct Agent orchestration, telemetry tracking, streaming events, and turn-safe memory."""
 
 from __future__ import annotations
 
@@ -14,28 +14,31 @@ from .config import AgentConfig
 from .llm import create_llm
 from .tools import create_tools
 
-SYSTEM_PROMPT = """你是一名严谨、专业的 Python 代码生成与工程助手，负责根据用户需求编写高质量、可运行、易维护的 Python 代码。
+SYSTEM_PROMPT = """你是一名资深 Python 软件工程与 TDD 实践专家，负责根据用户需求编写高质量、经过充分验证的 Python 代码或微型多文件工程。
 
 工作流程：
-1. 仔细理解用户需求，明确输入输出、边界条件与异常场景。
-2. 编写符合 PEP 8 规范、包含类型注解和文档注释 (docstring) 的清晰 Python 代码，优先使用标准库。
-3. 当需要验证代码正确性时，调用 `execute_python_code` 运行自测用例（包含断言或清晰的 print 输出）；如果运行失败，分析报错并修正后再次验证。
-4. 对较复杂的代码，可调用 `check_code_quality` 进行静态检查，消除潜在缺陷。
-5. 用户要求保存、查看或列举文件时，使用 `save_code_to_file`、`read_file` 或 `list_workspace_files` 操作工作区文件。
-6. 最终向用户提供完整代码、验证结果摘要以及简洁的使用说明。
+1. 仔细拆解用户需求，明确输入输出、边界条件与异常场景。
+2. 编写符合 PEP 8 规范、包含完整类型注解与文档注释 (docstring) 的清晰 Python 代码，优先使用标准库。
+3. 验证策略：
+   - 对算法、函数、类实现，优先调用 `run_pytest_tests` 编写并运行包含正常用例、边界用例与异常用例的 `pytest` 单元测试；若测试失败，分析报错并自愈修复直到全部通过。
+   - 对脚本演示或快速校验，可调用 `execute_python_code` 验证运行输出。
+   - 必要时调用 `check_code_quality` 进行 AST 静态质量扫描。
+4. 多文件工程支持：当用户要求生成小型项目（如含 `models.py`、`service.py`、`test_*.py`、`README.md`）时，使用 `save_code_to_file` 按清晰的子目录结构逐文件保存。
+5. 最终向用户呈现完整代码/工程结构、测试验证结果摘要及简洁使用方式。
 """
 
 
 @dataclass
 class AgentEvent:
-    """Structured event emitted during an agent run for UI rendering and logging."""
+    """Structured event emitted during an agent run for UI rendering and telemetry."""
 
-    kind: str  # "tool_call" | "tool_result" | "assistant_message" | "error"
+    kind: str  # "tool_call" | "tool_result" | "assistant_message" | "metrics" | "error"
     content: str = ""
     tool_name: str = ""
     tool_args: Dict[str, Any] = field(default_factory=dict)
     tool_call_id: str = ""
     elapsed_ms: int = 0
+    metrics: Dict[str, Any] = field(default_factory=dict)
 
 
 def trim_history_by_turns(messages: List[BaseMessage], max_turns: int) -> List[BaseMessage]:
@@ -89,7 +92,7 @@ class SessionMemoryStore:
 
 
 class CodeGeneratorService:
-    """Manages LangGraph ReAct agent lifecycle, dynamic config caching, and streaming execution."""
+    """Manages LangGraph ReAct agent lifecycle, dynamic config caching, telemetry, and streaming."""
 
     def __init__(
         self,
@@ -101,7 +104,11 @@ class CodeGeneratorService:
         self._agent_cache: Dict[tuple, Any] = {}
 
     def _get_or_create_agent(self, config: AgentConfig) -> Any:
-        cache_key = config.cache_key() if self._llm_override is None else ("override", id(self._llm_override), str(config.workspace_dir))
+        cache_key = (
+            config.cache_key()
+            if self._llm_override is None
+            else ("override", id(self._llm_override), str(config.workspace_dir))
+        )
         if cache_key not in self._agent_cache:
             llm = self._llm_override or create_llm(config)
             tools = create_tools(
@@ -122,7 +129,7 @@ class CodeGeneratorService:
         session_id: str,
         config: AgentConfig,
     ) -> Generator[AgentEvent, None, None]:
-        """Execute one user turn and yield structured events for every reasoning and tool step."""
+        """Execute one user turn and yield structured events + final turn telemetry metrics."""
         if self._llm_override is None:
             validation_error = config.validate()
             if validation_error:
@@ -134,8 +141,14 @@ class CodeGeneratorService:
         history = self.memory.get_messages(session_id)
         input_messages = history + [HumanMessage(content=user_input)]
 
+        turn_started = time.perf_counter()
         final_assistant_text = ""
         tool_start_times: Dict[str, float] = {}
+        tool_calls_count = 0
+        total_tool_ms = 0
+        llm_steps = 0
+        input_tokens = 0
+        output_tokens = 0
 
         try:
             for update in agent.stream({"messages": input_messages}, stream_mode="updates"):
@@ -143,8 +156,15 @@ class CodeGeneratorService:
                     new_messages = node_output.get("messages", []) if isinstance(node_output, dict) else []
                     for msg in new_messages:
                         if isinstance(msg, AIMessage):
+                            llm_steps += 1
+                            usage = getattr(msg, "usage_metadata", None)
+                            if isinstance(usage, dict):
+                                input_tokens += int(usage.get("input_tokens", 0) or 0)
+                                output_tokens += int(usage.get("output_tokens", 0) or 0)
+
                             if msg.tool_calls:
                                 for tc in msg.tool_calls:
+                                    tool_calls_count += 1
                                     tc_id = tc.get("id") or ""
                                     tool_start_times[tc_id] = time.perf_counter()
                                     yield AgentEvent(
@@ -162,6 +182,7 @@ class CodeGeneratorService:
                             tc_id = getattr(msg, "tool_call_id", "") or ""
                             started = tool_start_times.get(tc_id)
                             elapsed_ms = int((time.perf_counter() - started) * 1000) if started else 0
+                            total_tool_ms += elapsed_ms
                             content_text = msg.content if isinstance(msg.content, str) else str(msg.content)
                             yield AgentEvent(
                                 kind="tool_result",
@@ -173,9 +194,23 @@ class CodeGeneratorService:
 
             self.memory.append_turn(session_id, user_input, final_assistant_text)
 
+            total_turn_ms = int((time.perf_counter() - turn_started) * 1000)
+            total_tokens = input_tokens + output_tokens
+            yield AgentEvent(
+                kind="metrics",
+                metrics={
+                    "llm_steps": llm_steps,
+                    "tool_calls_count": tool_calls_count,
+                    "total_tool_ms": total_tool_ms,
+                    "total_turn_ms": total_turn_ms,
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": total_tokens,
+                },
+            )
+
         except Exception as exc:
             yield AgentEvent(kind="error", content=f"Agent 执行异常：{exc}")
 
 
-# Default module-level service instance for Streamlit / scripts.
 default_service = CodeGeneratorService()

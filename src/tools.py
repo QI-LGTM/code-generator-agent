@@ -1,8 +1,9 @@
-"""Sandboxed tools for code execution, static quality analysis, and workspace file I/O."""
+"""Sandboxed tools for code execution, TDD pytest verification, AST checks, and multi-file workspace I/O."""
 
 from __future__ import annotations
 
 import ast
+import io
 import os
 import re
 import subprocess
@@ -10,14 +11,16 @@ import sys
 import tempfile
 import time
 import uuid
+import zipfile
 from pathlib import Path
 from typing import List
 
 from langchain_core.tools import BaseTool, tool
 
 MAX_READ_FILE_BYTES = 100 * 1024  # 100 KB
+ALLOWED_TEXT_SUFFIXES = {".py", ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg"}
 
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\n(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:python|py|markdown|md|json|yaml|txt)?\s*\n(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
 def strip_markdown_fences(code: str) -> str:
@@ -30,11 +33,7 @@ def strip_markdown_fences(code: str) -> str:
 
 
 def prepare_code_for_execution(code: str) -> str:
-    """Safely wrap a trailing standalone top-level expression with print() using AST.
-
-    Unlike naive string manipulation, this preserves indentation and multi-line statements,
-    and never mutates code that already fails syntax parsing.
-    """
+    """Safely wrap a trailing standalone top-level expression with print() using AST."""
     cleaned = strip_markdown_fences(code)
     if not cleaned.strip():
         return cleaned
@@ -51,7 +50,6 @@ def prepare_code_for_execution(code: str) -> str:
     if not isinstance(last_node, ast.Expr):
         return cleaned
 
-    # Do not wrap standalone docstring/string literals or existing print() calls.
     if isinstance(last_node.value, ast.Constant) and isinstance(last_node.value.value, str):
         return cleaned
     if (
@@ -61,15 +59,10 @@ def prepare_code_for_execution(code: str) -> str:
     ):
         return cleaned
 
-    # Replace only the trailing top-level expression safely using AST line/col spans.
     lines = cleaned.splitlines(keepends=True)
     start_line = last_node.lineno - 1
     end_line = (last_node.end_lineno or last_node.lineno) - 1
-    if start_line < 0 or end_line >= len(lines):
-        return cleaned
-
-    # Only wrap if the expression starts at column 0 (top-level unindented statement).
-    if last_node.col_offset != 0:
+    if start_line < 0 or end_line >= len(lines) or last_node.col_offset != 0:
         return cleaned
 
     expr_source = "".join(lines[start_line : end_line + 1]).strip()
@@ -78,10 +71,7 @@ def prepare_code_for_execution(code: str) -> str:
 
 
 def resolve_safe_path(workspace_dir: Path, raw_path: str) -> Path:
-    """Resolve a user/LLM-provided path strictly inside workspace_dir.
-
-    Raises ValueError on empty path or path traversal attempts.
-    """
+    """Resolve a user/LLM-provided path strictly inside workspace_dir."""
     cleaned = (raw_path or "").strip().replace("\\", "/")
     if not cleaned:
         raise ValueError("文件名不能为空。")
@@ -89,15 +79,11 @@ def resolve_safe_path(workspace_dir: Path, raw_path: str) -> Path:
     workspace_root = workspace_dir.resolve()
     workspace_name = workspace_root.name
 
-    # Allow convenient relative paths like "output/demo.py" or "demo.py".
     if cleaned.startswith(f"{workspace_name}/"):
         cleaned = cleaned[len(workspace_name) + 1 :]
 
     candidate = Path(cleaned)
-    if candidate.is_absolute():
-        resolved = candidate.resolve()
-    else:
-        resolved = (workspace_root / candidate).resolve()
+    resolved = candidate.resolve() if candidate.is_absolute() else (workspace_root / candidate).resolve()
 
     try:
         resolved.relative_to(workspace_root)
@@ -113,6 +99,19 @@ def truncate_output(text: str, max_chars: int) -> str:
         return text
     omitted = len(text) - max_chars
     return f"{text[:max_chars]}\n... [输出过长，已截断剩余 {omitted} 个字符]"
+
+
+def build_workspace_zip(workspace_dir: Path) -> bytes:
+    """Package all saved files in workspace_dir into an in-memory ZIP archive."""
+    buf = io.BytesIO()
+    workspace_root = workspace_dir.resolve()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if workspace_root.exists():
+            for file_path in sorted(workspace_root.rglob("*")):
+                if file_path.is_file() and file_path.name != ".gitkeep":
+                    arcname = file_path.relative_to(workspace_root).as_posix()
+                    zf.write(file_path, arcname=arcname)
+    return buf.getvalue()
 
 
 def run_python_code(
@@ -174,7 +173,7 @@ def run_python_code(
 
     except subprocess.TimeoutExpired:
         return f"执行超时（超过 {timeout} 秒），子进程已被强制终止。"
-    except Exception as exc:  # pragma: no cover - defensive fallback
+    except Exception as exc:  # pragma: no cover
         return f"工具内部错误：{exc}"
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -182,6 +181,57 @@ def run_python_code(
                 tmp_path.unlink()
             except OSError:
                 pass
+
+
+def run_pytest_suite(
+    code: str,
+    test_code: str,
+    module_name: str = "solution",
+    timeout: int = 15,
+    max_output_chars: int = 8000,
+) -> str:
+    """Run pytest against provided implementation code and test code in an isolated temp directory."""
+    clean_code = strip_markdown_fences(code)
+    clean_test = strip_markdown_fences(test_code)
+    if not clean_code.strip() or not clean_test.strip():
+        return "TDD 测试失败：源代码或测试代码为空。"
+
+    safe_mod = re.sub(r"[^a-zA-Z0-9_]", "_", module_name.replace(".py", "")) or "solution"
+    start_ts = time.perf_counter()
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="agent_tdd_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            (tmp_root / f"{safe_mod}.py").write_text(clean_code, encoding="utf-8")
+            test_file = tmp_root / f"test_{safe_mod}.py"
+            test_file.write_text(clean_test, encoding="utf-8")
+
+            env = os.environ.copy()
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONPATH"] = str(tmp_root)
+
+            completed = subprocess.run(
+                [sys.executable, "-m", "pytest", "-v", "--tb=short", str(test_file)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                cwd=str(tmp_root),
+                env=env,
+            )
+            elapsed_ms = int((time.perf_counter() - start_ts) * 1000)
+            output = truncate_output((completed.stdout + "\n" + completed.stderr).strip(), max_output_chars)
+
+            if completed.returncode == 0:
+                return f"TDD pytest 全部通过（耗时 {elapsed_ms} ms）\n{output}"
+            return f"TDD pytest 存在失败（退出码 {completed.returncode}，耗时 {elapsed_ms} ms）\n{output}"
+
+    except subprocess.TimeoutExpired:
+        return f"TDD pytest 执行超时（超过 {timeout} 秒），测试进程已被终止。"
+    except Exception as exc:  # pragma: no cover
+        return f"TDD pytest 工具异常：{exc}"
 
 
 def analyze_code_quality(code: str) -> str:
@@ -205,7 +255,6 @@ def analyze_code_quality(code: str) -> str:
             if not ast.get_docstring(node):
                 findings.append(f"[建议] 第 {node.lineno} 行函数 `{node.name}` 缺少文档注释 (docstring)")
 
-            # Check mutable default arguments
             all_defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
             for default_expr in all_defaults:
                 if isinstance(default_expr, (ast.List, ast.Dict, ast.Set)):
@@ -248,7 +297,7 @@ def create_tools(
     def execute_python_code(code: str) -> str:
         """在独立子进程中执行 Python 代码并返回标准输出或报错信息。
 
-        当需要验证生成的代码能否正常运行、测试算法边界情况或调试报错时调用此工具。
+        当需要快速运行脚本、验证输出或调试报错时调用此工具。
         参数:
             code: 要执行的完整 Python 代码字符串。
         """
@@ -260,10 +309,26 @@ def create_tools(
         )
 
     @tool
+    def run_pytest_tests(code: str, test_code: str, module_name: str = "solution") -> str:
+        """在隔离沙箱中对目标代码执行自动化 pytest 单元测试（TDD 验证）。
+
+        参数:
+            code: 被测模块源代码，将保存为 `<module_name>.py`。
+            test_code: pytest 测试代码（需从 `<module_name>` 导入被测函数/类并编写 `test_*` 函数）。
+            module_name: 模块名（默认 `solution`）。
+        """
+        return run_pytest_suite(
+            code=code,
+            test_code=test_code,
+            module_name=module_name,
+            timeout=max(code_timeout, 15),
+            max_output_chars=max_output_chars,
+        )
+
+    @tool
     def check_code_quality(code: str) -> str:
         """对 Python 代码进行基于 AST 的静态语法、规范与常见缺陷检查。
 
-        用于检查语法错误、裸 except、可变默认参数、高风险函数调用以及文档注释完整性。
         参数:
             code: 要检查的 Python 代码字符串。
         """
@@ -271,23 +336,26 @@ def create_tools(
 
     @tool
     def save_code_to_file(code: str, filename: str = "") -> str:
-        """将生成的 Python 代码保存到工作区 output/ 目录中。
+        """将代码或项目文档保存到工作区 output/ 目录中（支持多文件子目录路径如 `todo_app/models.py`、`todo_app/README.md`）。
 
         参数:
-            code: 要保存的 Python 代码内容。
-            filename: 目标文件名（可选，不填则自动生成唯一文件名，自动补全 .py 后缀）。
+            code: 要保存的文件内容。
+            filename: 目标相对路径（可选，不填则自动生成 `.py` 文件；支持 `.py/.md/.txt/.json/.yaml/.toml`）。
         """
         cleaned = strip_markdown_fences(code)
         target_name = filename.strip() if filename else f"code_{uuid.uuid4().hex[:8]}.py"
-        if not target_name.endswith(".py"):
+        suffix = Path(target_name).suffix.lower()
+        if not suffix:
             target_name += ".py"
+        elif suffix not in ALLOWED_TEXT_SUFFIXES:
+            return f"保存失败：不支持的文件后缀 `{suffix}`，允许的后缀：{', '.join(sorted(ALLOWED_TEXT_SUFFIXES))}。"
 
         try:
             file_path = resolve_safe_path(workspace_dir, target_name)
             file_path.parent.mkdir(parents=True, exist_ok=True)
             file_path.write_text(cleaned, encoding="utf-8")
             rel_path = file_path.relative_to(workspace_dir.resolve())
-            return f"代码已安全保存到工作区：output/{rel_path.as_posix()}"
+            return f"文件已安全保存到工作区：output/{rel_path.as_posix()}"
         except Exception as exc:
             return f"保存失败：{exc}"
 
@@ -296,7 +364,7 @@ def create_tools(
         """读取工作区 output/ 目录内的文本文件内容。
 
         参数:
-            file_path: 工作区内的相对文件路径（例如 sum.py 或 output/sum.py）。
+            file_path: 工作区内的相对文件路径（例如 `sum.py` 或 `todo_app/models.py`）。
         """
         try:
             resolved = resolve_safe_path(workspace_dir, file_path)
@@ -320,7 +388,7 @@ def create_tools(
 
     @tool
     def list_workspace_files() -> str:
-        """列出工作区 output/ 目录中当前已保存的所有代码文件及其大小。"""
+        """列出工作区 output/ 目录中当前已保存的所有文件及其大小。"""
         workspace_root = workspace_dir.resolve()
         if not workspace_root.exists():
             return "工作区目录为空。"
@@ -340,6 +408,7 @@ def create_tools(
 
     return [
         execute_python_code,
+        run_pytest_tests,
         check_code_quality,
         save_code_to_file,
         read_file,
