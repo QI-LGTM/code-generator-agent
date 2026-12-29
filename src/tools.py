@@ -1,117 +1,347 @@
-from langchain_core.tools import tool  # 导入`@tool`装饰器，用它装饰的函数会自动被 LangChain 识别为 Agent 可用工具，函数名、参数、docstring 都会被 LLM 读取
-import subprocess  # 子进程
-import tempfile  # 临时文件
-import os  # 文件操作
-import uuid  # 生成唯一文件名，防止保存代码时被覆盖
-from .config import Config  # 超时配置
+"""Sandboxed tools for code execution, static quality analysis, and workspace file I/O."""
+
+from __future__ import annotations
+
+import ast
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import List
+
+from langchain_core.tools import BaseTool, tool
+
+MAX_READ_FILE_BYTES = 100 * 1024  # 100 KB
+
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:python|py)?\s*\n(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 
-@tool  # 装饰器，把这个函数注册为 LangChain 工具
-def execute_python_code(code: str) -> str:
+def strip_markdown_fences(code: str) -> str:
+    """Remove surrounding Markdown code fences if present."""
+    text = code.strip()
+    match = _CODE_FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip()
+    return code
+
+
+def prepare_code_for_execution(code: str) -> str:
+    """Safely wrap a trailing standalone top-level expression with print() using AST.
+
+    Unlike naive string manipulation, this preserves indentation and multi-line statements,
+    and never mutates code that already fails syntax parsing.
     """
-    在独立子进程中执行Python代码并返回运行结果。
-    当需要验证生成的代码是否能正常运行、计算结果或调试代码时使用此工具。
-    参数:
-        code: 要执行的完整Python代码字符串
-    """
-    # 在独立子进程中执行Python代码并返回运行结果。
-    # 当需要验证生成的代码是否能正常运行、计算结果或调试代码时使用此工具。
-    tmp_path = None  # 初始化临时文件路径
+    cleaned = strip_markdown_fences(code)
+    if not cleaned.strip():
+        return cleaned
 
-    # ========== 新增：自动补全print输出 ==========
-    code_lines = code.strip().splitlines()
-    if code_lines:
-        last_line = code_lines[-1].strip()
-        # 最后一行不是print、不是赋值、不是空行、不是注释，就自动包print
-        if (not last_line.startswith('print')
-                and '=' not in last_line
-                and last_line
-                and not last_line.startswith('#')):
-            code_lines[-1] = f'print({last_line})'
-            code = '\n'.join(code_lines)
-    # ======================================
+    try:
+        tree = ast.parse(cleaned)
+    except SyntaxError:
+        return cleaned
+
+    if not tree.body:
+        return cleaned
+
+    last_node = tree.body[-1]
+    if not isinstance(last_node, ast.Expr):
+        return cleaned
+
+    # Do not wrap standalone docstring/string literals or existing print() calls.
+    if isinstance(last_node.value, ast.Constant) and isinstance(last_node.value.value, str):
+        return cleaned
+    if (
+        isinstance(last_node.value, ast.Call)
+        and isinstance(last_node.value.func, ast.Name)
+        and last_node.value.func.id == "print"
+    ):
+        return cleaned
+
+    # Replace only the trailing top-level expression safely using AST line/col spans.
+    lines = cleaned.splitlines(keepends=True)
+    start_line = last_node.lineno - 1
+    end_line = (last_node.end_lineno or last_node.lineno) - 1
+    if start_line < 0 or end_line >= len(lines):
+        return cleaned
+
+    # Only wrap if the expression starts at column 0 (top-level unindented statement).
+    if last_node.col_offset != 0:
+        return cleaned
+
+    expr_source = "".join(lines[start_line : end_line + 1]).strip()
+    prefix = "".join(lines[:start_line])
+    return f"{prefix}print({expr_source})\n"
+
+
+def resolve_safe_path(workspace_dir: Path, raw_path: str) -> Path:
+    """Resolve a user/LLM-provided path strictly inside workspace_dir.
+
+    Raises ValueError on empty path or path traversal attempts.
+    """
+    cleaned = (raw_path or "").strip().replace("\\", "/")
+    if not cleaned:
+        raise ValueError("文件名不能为空。")
+
+    workspace_root = workspace_dir.resolve()
+    workspace_name = workspace_root.name
+
+    # Allow convenient relative paths like "output/demo.py" or "demo.py".
+    if cleaned.startswith(f"{workspace_name}/"):
+        cleaned = cleaned[len(workspace_name) + 1 :]
+
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+    else:
+        resolved = (workspace_root / candidate).resolve()
+
+    try:
+        resolved.relative_to(workspace_root)
+    except ValueError as exc:
+        raise ValueError(f"安全拦截：路径 '{raw_path}' 超出工作区目录 '{workspace_name}/'。") from exc
+
+    return resolved
+
+
+def truncate_output(text: str, max_chars: int) -> str:
+    """Truncate long stdout/stderr output cleanly."""
+    if len(text) <= max_chars:
+        return text
+    omitted = len(text) - max_chars
+    return f"{text[:max_chars]}\n... [输出过长，已截断剩余 {omitted} 个字符]"
+
+
+def run_python_code(
+    code: str,
+    workspace_dir: Path,
+    timeout: int = 10,
+    max_output_chars: int = 8000,
+) -> str:
+    """Execute Python code in an isolated UTF-8 subprocess with timeout protection."""
+    prepared_code = prepare_code_for_execution(code)
+    if not prepared_code.strip():
+        return "执行失败：代码内容为空。"
+
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    start_ts = time.perf_counter()
 
     try:
         with tempfile.NamedTemporaryFile(
-                mode='w', suffix='.py', delete=False, encoding='utf-8'  # 写模式、后缀加.py、不自动删除，utf-8防止中文乱码
-        ) as f:  # 创建临时文件
-            f.write(code)  # 把LLM代码写入临时文件
-            tmp_path = f.name
+            mode="w",
+            suffix=".py",
+            delete=False,
+            encoding="utf-8",
+            dir=str(workspace_dir),
+        ) as tmp_file:
+            tmp_file.write(prepared_code)
+            tmp_path = Path(tmp_file.name)
 
-        result = subprocess.run(  # 独立子进程中执行
-            ['python', tmp_path],  # 相当于在终端启动py
-            capture_output=True,  # 捕获stdout、stderr
-            text=True,  # true为字符串形式返回，f为字节
-            timeout=Config.CODE_TIMEOUT,  # 超时保护
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+
+        completed = subprocess.run(
+            [sys.executable, str(tmp_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            cwd=str(workspace_dir),
+            env=env,
+        )
+        elapsed_ms = int((time.perf_counter() - start_ts) * 1000)
+
+        stdout = truncate_output(completed.stdout.strip(), max_output_chars)
+        stderr = truncate_output(completed.stderr.strip(), max_output_chars)
+
+        if completed.returncode == 0:
+            if stdout:
+                return f"执行成功（耗时 {elapsed_ms} ms）\n标准输出：\n{stdout}"
+            return f"执行成功（耗时 {elapsed_ms} ms），无标准输出。"
+
+        parts = [f"执行失败（退出码 {completed.returncode}，耗时 {elapsed_ms} ms）"]
+        if stdout:
+            parts.append(f"标准输出：\n{stdout}")
+        if stderr:
+            parts.append(f"错误输出：\n{stderr}")
+        return "\n".join(parts)
+
+    except subprocess.TimeoutExpired:
+        return f"执行超时（超过 {timeout} 秒），子进程已被强制终止。"
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        return f"工具内部错误：{exc}"
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def analyze_code_quality(code: str) -> str:
+    """Run deterministic AST-based static quality checks on Python code."""
+    cleaned = strip_markdown_fences(code)
+    if not cleaned.strip():
+        return "静态检查失败：代码内容为空。"
+
+    try:
+        tree = ast.parse(cleaned)
+    except SyntaxError as exc:
+        return f"语法错误（第 {exc.lineno} 行，第 {exc.offset} 列）：{exc.msg}"
+
+    findings: List[str] = []
+    func_count = 0
+    class_count = 0
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            func_count += 1
+            if not ast.get_docstring(node):
+                findings.append(f"[建议] 第 {node.lineno} 行函数 `{node.name}` 缺少文档注释 (docstring)")
+
+            # Check mutable default arguments
+            all_defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+            for default_expr in all_defaults:
+                if isinstance(default_expr, (ast.List, ast.Dict, ast.Set)):
+                    findings.append(
+                        f"[警告] 第 {node.lineno} 行函数 `{node.name}` 使用了可变对象作为默认参数"
+                    )
+                    break
+
+        elif isinstance(node, ast.ClassDef):
+            class_count += 1
+            if not ast.get_docstring(node):
+                findings.append(f"[建议] 第 {node.lineno} 行类 `{node.name}` 缺少文档注释 (docstring)")
+
+        elif isinstance(node, ast.ExceptHandler) and node.type is None:
+            findings.append(f"[警告] 第 {node.lineno} 行使用了裸 `except:`，建议捕获具体异常类型")
+
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in {"eval", "exec"}:
+                findings.append(f"[安全] 第 {node.lineno} 行调用了高风险动态执行函数 `{node.func.id}()`")
+
+    line_count = len(cleaned.splitlines())
+    summary = f"语法检查通过（共 {line_count} 行，{class_count} 个类，{func_count} 个函数）。"
+    if not findings:
+        return f"{summary}\n静态质量检查未发现明显规范或安全问题。"
+
+    report_lines = [summary, f"发现 {len(findings)} 项改进建议："]
+    report_lines.extend(f"- {item}" for item in findings)
+    return "\n".join(report_lines)
+
+
+def create_tools(
+    workspace_dir: Path,
+    code_timeout: int = 10,
+    max_output_chars: int = 8000,
+) -> List[BaseTool]:
+    """Create a set of sandboxed LangChain tools bound to a specific workspace."""
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+
+    @tool
+    def execute_python_code(code: str) -> str:
+        """在独立子进程中执行 Python 代码并返回标准输出或报错信息。
+
+        当需要验证生成的代码能否正常运行、测试算法边界情况或调试报错时调用此工具。
+        参数:
+            code: 要执行的完整 Python 代码字符串。
+        """
+        return run_python_code(
+            code=code,
+            workspace_dir=workspace_dir,
+            timeout=code_timeout,
+            max_output_chars=max_output_chars,
         )
 
-        if result.returncode == 0:  # 成功、失败、超时、兜底
-            return f"执行成功\n输出：\n{result.stdout}" if result.stdout.strip() else "执行成功 ，无输出"
-        else:
-            return f"执行失败（退出码{result.returncode})\n标准输出：\n{result.stdout}\n输出错误：\n{result.stderr}"
-    except subprocess.TimeoutExpired:
-        return f"执行超时（超过{Config.CODE_TIMEOUT}秒），代码已被强制终止"
-    except Exception as e:
-        return f"工具内部错误：{str(e)}"
-    finally:  # 无论成功失败都执行：清理
-        if tmp_path and os.path.exists(tmp_path):  # 文件存在且有路径
-            os.unlink(tmp_path)  # 删除
+    @tool
+    def check_code_quality(code: str) -> str:
+        """对 Python 代码进行基于 AST 的静态语法、规范与常见缺陷检查。
 
+        用于检查语法错误、裸 except、可变默认参数、高风险函数调用以及文档注释完整性。
+        参数:
+            code: 要检查的 Python 代码字符串。
+        """
+        return analyze_code_quality(code)
 
+    @tool
+    def save_code_to_file(code: str, filename: str = "") -> str:
+        """将生成的 Python 代码保存到工作区 output/ 目录中。
 
-@tool
-def save_code_to_file(code: str, filename: str = None) -> str:
-    """
-    将生成的代码保存到本地output目录下的文件中。
-    参数:
-        code: 要保存的代码内容
-        filename: 文件名（可选，不填则自动生成）
-    """
-    # 将生成的代码保存到本地output目录
-    output_dir = "output"
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)  # 创建目录
+        参数:
+            code: 要保存的 Python 代码内容。
+            filename: 目标文件名（可选，不填则自动生成唯一文件名，自动补全 .py 后缀）。
+        """
+        cleaned = strip_markdown_fences(code)
+        target_name = filename.strip() if filename else f"code_{uuid.uuid4().hex[:8]}.py"
+        if not target_name.endswith(".py"):
+            target_name += ".py"
 
-    if not filename:  # 未指定文件名
-        filename = f"code_{uuid.uuid4().hex[:8]}.py"  # uuid的前八位生成文件名，hex去掉连字符
+        try:
+            file_path = resolve_safe_path(workspace_dir, target_name)
+            file_path.parent.mkdir(parents=True, exist_ok=True)
+            file_path.write_text(cleaned, encoding="utf-8")
+            rel_path = file_path.relative_to(workspace_dir.resolve())
+            return f"代码已安全保存到工作区：output/{rel_path.as_posix()}"
+        except Exception as exc:
+            return f"保存失败：{exc}"
 
-    if not filename.endswith('.py'):  # 忘补py，补py
-        filename += '.py'
+    @tool
+    def read_file(file_path: str) -> str:
+        """读取工作区 output/ 目录内的文本文件内容。
 
-    file_path = os.path.join(output_dir, filename)  # 拼接路径
+        参数:
+            file_path: 工作区内的相对文件路径（例如 sum.py 或 output/sum.py）。
+        """
+        try:
+            resolved = resolve_safe_path(workspace_dir, file_path)
+        except ValueError as exc:
+            return str(exc)
 
-    try:
-        with open(file_path, "w", encoding='utf-8') as f:  # 写入到某文件
-            f.write(code)
-        return f"代码已保存到：{file_path}"
-    except Exception as e:  # 兜底捕获
-        return f"保存失败：{str(e)}"
+        if not resolved.exists() or not resolved.is_file():
+            return f"文件不存在：{file_path}"
 
+        if resolved.stat().st_size > MAX_READ_FILE_BYTES:
+            return f"文件过大（超过 {MAX_READ_FILE_BYTES // 1024} KB），已拦截读取以防止上下文溢出。"
 
-@tool
-def read_file(file_path: str) -> str:
-    """
-    读取本地文件内容并返回。
-    用于查看已生成的代码文件、项目文件或其他文本文件。
-    参数:
-        file_path: 要读取的文件路径（相对或绝对路径）
-    """
-    # 查看已生成的文件
-    if not os.path.exists(file_path):
-        return f"文件不存在：{file_path}"
+        try:
+            content = resolved.read_text(encoding="utf-8")
+            rel_path = resolved.relative_to(workspace_dir.resolve())
+            return f"文件内容（output/{rel_path.as_posix()}）：\n\n{content}"
+        except UnicodeDecodeError:
+            return "无法读取：文件不是 UTF-8 编码文本文件。"
+        except Exception as exc:
+            return f"读取失败：{exc}"
 
-    if os.path.getsize(file_path) > 100 * 1024:
-        return f"文件过大，不读取，防止上下文溢出"
+    @tool
+    def list_workspace_files() -> str:
+        """列出工作区 output/ 目录中当前已保存的所有代码文件及其大小。"""
+        workspace_root = workspace_dir.resolve()
+        if not workspace_root.exists():
+            return "工作区目录为空。"
 
-    try:
-        with open(file_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-        return f"文件内容（{file_path}）：\n\n{content}"  # 返回时带上文件名
-    except UnicodeDecodeError:
-        return "无法读取：文件不是utf-8编码文件"
-    except Exception as e:
-        return f"读取失败：{str(e)}"
+        files = sorted(
+            p for p in workspace_root.rglob("*")
+            if p.is_file() and p.name != ".gitkeep"
+        )
+        if not files:
+            return "工作区 output/ 中暂无已保存的文件。"
 
+        lines = [f"工作区共有 {len(files)} 个文件："]
+        for path in files:
+            rel = path.relative_to(workspace_root).as_posix()
+            lines.append(f"- output/{rel} ({path.stat().st_size} bytes)")
+        return "\n".join(lines)
 
-def get_tool():  # 工具列表
-    return [execute_python_code, save_code_to_file, read_file]
+    return [
+        execute_python_code,
+        check_code_quality,
+        save_code_to_file,
+        read_file,
+        list_workspace_files,
+    ]
